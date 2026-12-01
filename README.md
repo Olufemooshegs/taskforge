@@ -1,5 +1,7 @@
 # TaskForge
 
+[![test](https://github.com/Olufemooshegs/taskforge/actions/workflows/test.yml/badge.svg)](https://github.com/Olufemooshegs/taskforge/actions/workflows/test.yml)
+
 Distributed background-job processing engine. **PostgreSQL is the authoritative source of job state. Redis Streams is a dispatch transport, not a job database.**
 
 Built against the technical specification in `docs/architecture.md` (source of truth).
@@ -14,6 +16,8 @@ Built against the technical specification in `docs/architecture.md` (source of t
 
 End-to-end flow works and is demonstrable: submit → persist → dispatch → claim → execute → retry → dead-letter → recover-after-Redis-outage → recover-after-worker-crash, plus a Next.js operational dashboard and a typed Python SDK.
 
+**Post-MVP reliability hardening** (2 weeks after MVP): backend integration + chaos test suites, CI workflow, 45 backend tests. See `## Testing` below.
+
 | Block | Scope | Status |
 |---|---|---|
 | 1 | Foundation (Postgres 16, Redis 7, Compose stack) | ✅ |
@@ -25,8 +29,9 @@ End-to-end flow works and is demonstrable: submit → persist → dispatch → c
 | 4 | Dashboard (Overview / Jobs / Detail) + backend tests + this README | ✅ |
 | 5 | Lease reaper + lease renewal + worker crash recovery (INV-09) | ✅ |
 | 6 | Python SDK (`sdk/`) — typed async client + task registry | ✅ |
+| 7 | Integration + chaos test suites + CI (post-MVP) | ✅ |
 
-Tagged releases: `v0.1.0-mvp`, `v0.1.1-redesign`, `v0.1.2-resilient`, `v0.1.3-sdk`.
+Tagged releases: `v0.1.0-mvp`, `v0.1.1-redesign`, `v0.1.2-resilient`, `v0.1.3-sdk`, `v0.1.4-pypi`, `v0.1.6-sdk-0.1.4`, `v0.2.0-reliability-tested`.
 
 ---
 
@@ -64,7 +69,7 @@ First dashboard hit triggers a Next.js dev compile (~8s); subsequent hits are <3
 
 ## Python SDK
 
-A typed async client for the HTTP API lives in [`sdk/`](./sdk/README.md).
+A typed async client for the HTTP API. Installable from PyPI:
 
 ```bash
 pip install taskforge-sdk
@@ -83,7 +88,17 @@ async with TaskForgeClient(api_key="dev-api-key-change-me") as client:
     print(final.status)  # "succeeded"
 ```
 
+Or, for development from a local checkout:
+
+```bash
+git clone https://github.com/Olufemooshegs/taskforge.git
+cd taskforge/sdk
+pip install -e ".[dev]"
+```
+
 Full SDK docs: [`sdk/README.md`](./sdk/README.md). 20 tests via `pytest`.
+
+Live package: [pypi.org/project/taskforge-sdk](https://pypi.org/project/taskforge-sdk/)
 
 ---
 
@@ -480,27 +495,93 @@ sequenceDiagram
 
 ### Automated tests
 
-```bash
-# Backend: 31 tests
-docker compose exec backend pytest -q
+**Three tiers**, each independently runnable:
 
-# SDK: 20 tests (independent venv, no live backend needed)
-pip install taskforge-sdk && pytest -q
+```bash
+# 1. Unit only — no database, no chaos
+docker compose exec backend pytest -q -m "not integration and not chaos"
+
+# 2. Integration only — needs Postgres + Redis (via docker compose)
+docker compose exec backend pytest -q -m "integration and not chaos"
+
+# 3. Chaos only — from HOST, needs `docker compose up -d` running
+cd backend
+python3 -m venv /tmp/chaos-venv && source /tmp/chaos-venv/bin/activate
+pip install -q pytest pytest-asyncio httpx
+pytest tests/chaos/ -v -p no:cacheprovider
 ```
 
-**Backend** (`backend/tests/unit/`) — 4 files:
+Or, all in one (chaos tests skip automatically inside the container):
+
+```bash
+docker compose exec backend pytest -q     # → 43 passed, 2 skipped
+```
+
+**Total: 45 backend tests** (31 unit + 12 integration + 2 chaos) + 20 SDK tests.
+
+---
+
+**Backend unit** (`backend/tests/unit/`) — 4 files, 31 tests:
 - `test_retry_policy.py` — backoff computation, jitter bounds, cap, defaults
 - `test_idempotency.py` — fingerprint determinism, dict-order invariance, uniqueness
 - `test_error_classification.py` — retryable vs permanent via real executor
 - `test_payload_validation.py` — task-name regex, priority, timeout, retry policy bounds
 
-**SDK** (`sdk/tests/`) — 2 files:
-- `test_client.py` — 16 tests via `httpx.MockTransport` (no live backend): enqueue body, retry policy, idempotency, pagination, multi-status params, error mapping, connection errors, `wait_for`
-- `test_registry.py` — 4 tests: bare decorator, named decorator, empty parens, duplicate detection
+**Backend integration** (`backend/tests/integration/`) — 5 files, 12 tests,
+marked `@pytest.mark.integration`, require live Postgres:
+- `test_claim_semantics.py` — INV-03 (concurrent claims), INV-04 (stale
+  lease token), INV-08 (duplicate dispatch) against real `claim_one` +
+  `record_success` code paths
+- `test_tenant_isolation.py` — INV-12: `get_job`, `list_jobs`,
+  `cancel_job` all reject cross-tenant access
+- `test_tenant_isolation_adversarial.py` — INV-12 under adversarial shapes:
+  same queue name in two tenants, cross-tenant submit to another tenant's
+  queue
+- `test_outbox_duplicate.py` — INV-08: duplicate outbox rows → single
+  claim; idempotent submit → single outbox row
+- `test_reaper_expiry.py` — INV-09 via forced lease expiry: attempt
+  `worker_lost`, job retried or dead-lettered
 
-### Manual verification scripts
+**Backend chaos** (`backend/tests/chaos/`) — 2 files, 2 tests, marked
+`@pytest.mark.chaos`, require host-side `docker compose` control:
+- `test_redis_outage.py` — INV-10: real stop/start of Redis; jobs
+  submitted while down still succeed via polling; backlog drains on
+  recovery; dispatch resumes normally
+- `test_worker_crash.py` — INV-09 via `crash_self` handler (os._exit(1)
+  mid-execution): Docker `restart: on-failure:5` restarts the worker,
+  reaper marks attempt `worker_lost`, job dead-lettered after max attempts
 
-During development, integration / concurrency / failure-injection were verified via shell scripts (`verify_retry.sh`, `verify_concurrency.sh`, `verify_dispatch.sh`, `verify_reaper.sh`). These are the source of truth for "it works end-to-end" claims in this README. Converting them to committed pytest fixtures is the top item in Planned Features.
+Chaos tests are automatically skipped inside the backend container
+(detected via `/.dockerenv`). They only depend on `pytest + httpx` on the
+host — no app-internal imports, no `asyncpg` build required.
+
+**SDK** (`sdk/tests/`) — 2 files, 20 tests:
+- `test_client.py` — 16 tests via `httpx.MockTransport` (no live backend)
+- `test_registry.py` — 4 tests for decorator forms
+
+### Continuous integration
+
+`.github/workflows/test.yml` runs on every push to `main` and every PR:
+
+| Job | What it does |
+|---|---|
+| `sdk` | `pip install -e ./sdk` + `pytest -q` (20 tests) |
+| `full-stack` | `docker compose up -d` → migrate → unit (31) → integration (12) → chaos (2) from host. Runs against the same compose stack developers run locally. |
+
+Live status: [![test](https://github.com/Olufemooshegs/taskforge/actions/workflows/test.yml/badge.svg)](https://github.com/Olufemooshegs/taskforge/actions/workflows/test.yml)
+
+### Coverage by invariant
+
+| Invariant | Verified by |
+|---|---|
+| INV-03 (no two valid leases) | `test_claim_semantics.py::test_concurrent_claims_exactly_one_wins` |
+| INV-04 (lease token fencing) | `test_claim_semantics.py::test_stale_lease_token_cannot_ack` |
+| INV-08 (duplicate dispatch) | `test_claim_semantics.py::test_duplicate_dispatch_no_duplicate_ownership`, `test_outbox_duplicate.py` |
+| INV-09 (expired leases recovered) | `test_reaper_expiry.py` (simulated) + `test_worker_crash.py` (real crash) |
+| INV-10 (Redis outage doesn't lose jobs) | `test_redis_outage.py` (real stop/start) |
+| INV-12 (tenant-scoped queries) | `test_tenant_isolation.py` + `test_tenant_isolation_adversarial.py` |
+
+INV-01, INV-02, INV-05, INV-06, INV-07, INV-11 are structural (enforced by transaction boundaries and SQL predicates) and are indirectly verified by every passing integration test.
 
 ---
 
@@ -571,8 +652,15 @@ All configuration via environment variables. See `.env.example` for the full lis
 - ✅ `TaskForgeClient` — async client with enqueue, get, list, iter, cancel, wait_for, queues, health
 - ✅ `TaskRegistry` — framework-agnostic handler registration with three decorator forms
 - ✅ Typed error hierarchy mapping HTTP statuses
-- ✅ Installable via `pip install -e ./sdk`
+- ✅ Published to PyPI (`pip install taskforge-sdk`)
 - ✅ Runnable quickstart against live backend
+
+**Testing**
+- ✅ 31 unit tests (retry policy, idempotency, error classification, payload validation)
+- ✅ 12 integration tests (INV-03, INV-04, INV-08, INV-09, INV-12)
+- ✅ 2 chaos tests (INV-09 via real worker crash, INV-10 via real Redis stop/start)
+- ✅ 20 SDK tests
+- ✅ GitHub Actions CI running all tiers on every push
 
 ---
 
@@ -580,21 +668,24 @@ All configuration via environment variables. See `.env.example` for the full lis
 
 | # | Item | Notes |
 |---|---|---|
-| 1 | **Automated pytest versions of integration/concurrency/failure tests** | Currently shell scripts run during development. Committing them as pytest fixtures gives `pytest -q` full coverage of the invariants. |
-| 2 | **Manual retry from `failed` state** | `POST /jobs/{id}/retry`. Currently `failed` is defined but no API action produces it. |
-| 3 | **Dead-letter replay** | `POST /dead-letters/{id}/replay` (spec §11.2). Row + inspection exist; replay action doesn't. |
-| 4 | **Dead-letter dashboard page** | API exists. UI page not built. |
-| 5 | **Prometheus `/metrics` + Grafana** | Spec §15 metric list. |
-| 6 | **Weighted fair scheduling** | Spec §10. Currently strict priority (high floods can starve low). |
-| 7 | **SSE live updates in dashboard** | Replaces 2-3s polling. |
-| 8 | **k6 benchmark report** | Spec §15. |
-| 9 | **Rate limiting** | Spec §14. |
-| 10 | **Queue-level `max_concurrency` enforcement** | Column exists, worker doesn't honor per-queue caps. |
-| 11 | **Multi-tenant isolation tests** | Single tenant seeded; enforcement untested adversarially. |
-| 12 | **Worker heartbeat staleness monitoring** | Not surfaced as a metric or alert. |
-| 13 | **`XAUTOCLAIM` for pending dispatch messages** | Spec §3.3 explicitly deferred. |
-| 14 | **SDK: batch enqueue** | Submit N jobs in one HTTP call. |
-| 15 | **SDK: sync client** | Currently async-only. |
+| 1 | **Prometheus `/metrics` endpoint** | Job submission/completion/retry/failure counters, execution and queue-wait histograms, queue depth gauges. `/metrics` from `prometheus_client`. |
+| 2 | **Queue wait-time percentiles** | P50/P95/P99 time from `jobs.scheduled_at` to claim. Operators need this to know if the system is falling behind. |
+| 3 | **Structured logs with job/attempt correlation** | `contextvars`-based log filter that injects `job_id`, `attempt_id`, `worker_id` into every log line during a handler run. |
+| 4 | **Prometheus alerts** | Stuck jobs (no state change > 5m), stale workers (heartbeat > 60s), high DLQ rate. Config in `infrastructure/prometheus/`. |
+| 5 | **Grafana dashboards** | Throughput, queue depth, success rate, DLQ count, queue wait percentiles. One provisioning YAML + one dashboard JSON. |
+| 6 | **Manual retry from `failed` state** | `POST /jobs/{id}/retry`. Currently `failed` is defined but no API action produces it. |
+| 7 | **Dead-letter replay** | `POST /dead-letters/{id}/replay`. Row + inspection exist; replay action doesn't. |
+| 8 | **Dead-letter dashboard page** | API exists. UI page not built. |
+| 9 | **Weighted fair scheduling** | Spec §10. Currently strict priority (high floods can starve low). |
+| 10 | **SSE live updates in dashboard** | Replaces 2-3s polling. |
+| 11 | **k6 benchmark report** | Spec §15. |
+| 12 | **Rate limiting** | Spec §14. |
+| 13 | **Queue-level `max_concurrency` enforcement** | Column exists, worker doesn't honor per-queue caps. |
+| 14 | **Worker heartbeat staleness monitoring** | Not surfaced as a metric or alert. |
+| 15 | **`XAUTOCLAIM` for pending dispatch messages** | Spec §3.3 explicitly deferred. |
+| 16 | **OpenTelemetry tracing** | Low priority — needs a trace backend (Jaeger/Tempo) to be visible. Metrics + logs cover the same operational ground for v1. |
+| 17 | **SDK: batch enqueue** | Submit N jobs in one HTTP call. |
+| 18 | **SDK: sync client** | Currently async-only. |
 
 ---
 
@@ -608,23 +699,21 @@ Documented honestly per spec §0 and §20.
 
 3. **`XAUTOCLAIM` not implemented.** Consumer acks immediately after waking claim loop; if wake is lost, PostgreSQL polling picks up the job within 1s.
 
-4. **Integration/concurrency/failure tests are shell scripts, not pytest.** All categories in §17 were manually verified during development. Automated versions are top of the Planned list.
+4. **Dead-letter replay endpoint not wired.** `dead_letter_entries` rows exist and are queryable via `/api/v1/dead-letters`. The `POST .../replay` action is planned.
 
-5. **Dead-letter replay endpoint not wired.** `dead_letter_entries` rows exist and are queryable via `/api/v1/dead-letters`. The `POST .../replay` action is planned.
+5. **Dashboard is polling, not SSE.** 2-3s interval. Spec §13 explicitly allows this for MVP.
 
-6. **Dashboard is polling, not SSE.** 2-3s interval. Spec §13 explicitly allows this for MVP.
+6. **`next@14.2.18` CVE (2025-12-11).** npm warns on this version. Post-deadline upgrade pending. No new attack surface for the local MVP scope; upgrade to patched `14.2.x` or `15.x` before any deployment.
 
-7. **`next@14.2.18` CVE (2025-12-11).** npm warns on this version. Post-deadline upgrade pending. No new attack surface for the local MVP scope; upgrade to patched `14.2.x` or `15.x` before any deployment.
+7. **Local Python is 3.14; backend container uses 3.12-slim.** All backend Python runs inside the container. SDK runs on host Python 3.10+ (no compiled deps). Chaos tests run from a host venv with only `pytest + httpx` — no `asyncpg` build required.
 
-8. **Local Python is 3.14; backend container uses 3.12-slim.** All backend Python runs inside the container. SDK runs on host Python 3.10+ (no compiled deps).
+8. **`metadata` column renamed to `extra_data`** in `audit_logs`. SQLAlchemy reserves `metadata` on declarative models. Same semantics.
 
-9. **`metadata` column renamed to `extra_data`** in `audit_logs`. SQLAlchemy reserves `metadata` on declarative models. Same semantics.
+9. **Task handlers are I/O-bound only.** CPU-bound handlers block the event loop (documented per spec §8). Process-pool extension deferred.
 
-10. **Task handlers are I/O-bound only.** CPU-bound handlers block the event loop (documented per spec §8). Process-pool extension deferred.
+10. **SDK is async-only.** No sync client wrapper. Also missing: batch enqueue, client-side retries, CLI. See [`sdk/README.md`](./sdk/README.md#whats-not-here-yet).
 
-11. **`pytest_asyncio` deprecation warning** on test runs. Harmless. One-line fix pending in `pyproject.toml`.
-
-12. **SDK is async-only.** No sync client wrapper. Also missing: batch enqueue, client-side retries, CLI. See [`sdk/README.md`](./sdk/README.md#whats-not-here-yet).
+11. **No metrics endpoint yet.** `/metrics` for Prometheus is the top item in Planned features. Currently the dashboard polls `/stats` JSON, which is a different (and less standard) observability interface.
 
 ---
 
@@ -648,22 +737,27 @@ taskforge/
 │   │   ├── schemas/            Pydantic request/response
 │   │   └── services/           job_service · dead_letter_service
 │   ├── migrations/             Alembic (hand-written initial)
-│   └── tests/unit/             31 pytest tests
+│   └── tests/
+│       ├── unit/               31 tests (pure functions, no DB)
+│       ├── integration/        12 tests (need Postgres + Redis)
+│       └── chaos/              2 tests (host-only, real stop/kill)
 ├── dashboard/                  Next.js 14 (App Router) + Tailwind
 │   ├── app/                    / · /jobs · /jobs/[id]
 │   │   └── api/tf/[...path]/   server-side API-key proxy
 │   ├── components/             Nav · Card · LiveDot · Sparkline · StatusVein ·
 │   │                           CountTick · StatusBadge · AttemptTimeline
 │   └── lib/                    api client · polling hook · types
-├── sdk/                        Python SDK (pip install -e ./sdk)
+├── sdk/                        Python SDK (pip install taskforge-sdk)
 │   ├── taskforge/              client · registry · types · exceptions
 │   ├── tests/                  20 pytest tests
 │   ├── examples/quickstart.py  runs against live backend
 │   ├── pyproject.toml
 │   └── README.md
+├── .github/
+│   └── workflows/test.yml      CI (sdk + full-stack jobs)
 ├── infrastructure/             (reserved: Prometheus, Grafana)
 ├── benchmarks/                 (reserved: k6 scripts, reports)
-├── docs/                       architecture.md and companions
+├── docs/                       architecture.md, reliability.md
 ├── docker-compose.yml
 ├── .env.example
 ├── Makefile
@@ -695,5 +789,6 @@ make shell-redis       # redis-cli into taskforge redis
 ## Contact / source
 
 **Source:** https://github.com/Olufemooshegs/taskforge
+**PyPI:** https://pypi.org/project/taskforge-sdk/
 
-Single-tenant dev instance. All local. See `docs/architecture.md` for the full design spec.
+Single-tenant dev instance. All local. See `docs/architecture.md` for the full design spec, `docs/reliability.md` for invariant-by-invariant verification.

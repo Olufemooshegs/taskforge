@@ -40,6 +40,7 @@ testpaths = ["tests"]
 filterwarnings = ["ignore::DeprecationWarning"]
 markers = [
     "integration: requires live Postgres (via docker compose)",
+    "chaos: requires host-side Docker control (runs from host, not container)",
 ]
 
 [tool.ruff]
