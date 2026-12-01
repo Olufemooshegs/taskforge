@@ -4,16 +4,23 @@ Real applications register their own via @registry.task(name=...).
 """
 
 import asyncio
+import logging
 import os
 from typing import Any
 
 from app.domain.policies.retry import PermanentError
 from app.workers.registry import registry
 
+log = logging.getLogger("taskforge.handlers")
+
 
 @registry.task(name="echo")
 async def echo(payload: dict[str, Any]) -> dict[str, Any]:
+    # Logged twice to demonstrate context persistence across awaits.
+    # Both lines will carry the same [job=... a=... w=...] prefix.
+    log.info("echo handler started")
     await asyncio.sleep(0)
+    log.info("echo handler finished")
     return {"echoed": payload}
 
 

@@ -1,5 +1,6 @@
 """Unit tests for executor classification (retryable vs permanent) — spec 17."""
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 
@@ -20,6 +21,8 @@ def _make_claim(task_name: str, payload: dict | None = None, timeout: int = 5) -
         timeout_seconds=timeout,
         lease_token=uuid.uuid4(),
         lease_generation=1,
+        priority=2,
+        scheduled_at=datetime.now(UTC),
     )
 
 

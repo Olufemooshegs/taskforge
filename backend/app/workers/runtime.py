@@ -20,6 +20,12 @@ from app.workers.ack_manager import record_failure, record_success
 from app.workers.executor import execute
 from app.workers.lease_manager import renew_lease
 from app.workers.recovery import recovery_loop
+from app.monitoring.logging import (
+    bind_job_context,
+    bind_worker_context,
+    clear_job_context,
+    setup_worker_logging,
+)
 from app.workers.registry import registry
 
 log = logging.getLogger("taskforge.worker")
@@ -38,6 +44,7 @@ class WorkerRuntime:
         self.stop_event = asyncio.Event()
         self.wake_event = asyncio.Event()
         self.in_flight: set[asyncio.Task] = set()
+        self.queue_name_by_id: dict[uuid.UUID, str] = {}
 
     async def startup(self) -> None:
         async with SessionFactory() as session:
@@ -49,6 +56,7 @@ class WorkerRuntime:
                     log.warning("queue '%s' not found for tenant, skipping", qname)
                     continue
                 self.queue_ids.append(q.id)
+                self.queue_name_by_id[q.id] = q.name
 
             if not self.queue_ids:
                 raise RuntimeError("worker has no resolvable queues to serve")
@@ -158,6 +166,7 @@ class WorkerRuntime:
                 worker_id=self.worker_id,
                 queue_ids=self.queue_ids,
                 lease_duration_seconds=self.settings.lease_duration_seconds,
+            queue_name_by_id=self.queue_name_by_id,
             )
 
     async def _wait_or_wake(self, timeout: float) -> None:
@@ -213,8 +222,20 @@ class WorkerRuntime:
                 pass
 
     async def _run_claimed(self, claim: claim_manager.ClaimedJob) -> None:
+        # Bind context BEFORE creating the renewal task — the child task
+        # inherits the current context at creation time, so it must be
+        # bound first for the renewer's log lines to carry the same IDs.
+        bind_job_context(
+            job_id=str(claim.job_id),
+            attempt_id=str(claim.attempt_id),
+        )
+        log.info(
+            "claimed job=%s attempt=%d task=%s",
+            claim.job_id, claim.attempt_number, claim.task_name,
+        )
         stop_renew = asyncio.Event()
         renewer = asyncio.create_task(self._renew_loop(claim, stop_renew))
+        queue_name = self.queue_name_by_id.get(claim.queue_id, "unknown")
         try:
             outcome = await execute(claim)
             async with SessionFactory() as session:
@@ -226,6 +247,8 @@ class WorkerRuntime:
                         worker_id=self.worker_id,
                         lease_token=claim.lease_token,
                         outcome=outcome,
+                        queue_name=queue_name,
+                        task_name=claim.task_name,
                     )
                 else:
                     applied = await record_failure(
@@ -236,6 +259,8 @@ class WorkerRuntime:
                         lease_token=claim.lease_token,
                         outcome=outcome,
                         retry_policy=claim.retry_policy,
+                        queue_name=queue_name,
+                        task_name=claim.task_name,
                     )
             if not applied:
                 log.warning("job %s: lease no longer valid, ack skipped", claim.job_id)
@@ -257,6 +282,7 @@ class WorkerRuntime:
                 await asyncio.wait_for(renewer, timeout=2.0)
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 renewer.cancel()
+            clear_job_context()
 
     async def run(self) -> None:
         await self.startup()
@@ -298,10 +324,6 @@ class WorkerRuntime:
                 if claim is None:
                     await self._wait_or_wake(timeout=1.0)
                     continue
-                log.info(
-                    "claimed job=%s attempt=%d task=%s",
-                    claim.job_id, claim.attempt_number, claim.task_name,
-                )
                 task = asyncio.create_task(self._run_claimed(claim))
                 self.in_flight.add(task)
                 task.add_done_callback(self.in_flight.discard)
@@ -332,11 +354,19 @@ class WorkerRuntime:
 
 
 async def _main() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-    )
+    setup_worker_logging()
+
+    # Expose Prometheus metrics for the worker process on :9090.
+    # Separate port from the API because the worker has its own metrics
+    # registry (execution timing, retry counters). Prometheus scrapes both
+    # endpoints in production.
+    from prometheus_client import start_http_server
+    import app.monitoring.metrics  # noqa: F401 - registers metrics in REGISTRY
+    start_http_server(9090)
+
     runtime = WorkerRuntime()
+    bind_worker_context(worker_id=str(runtime.worker_id))
+    logging.getLogger("taskforge.worker").info("metrics server listening on :9090")
     loop = asyncio.get_running_loop()
 
     def on_signal() -> None:

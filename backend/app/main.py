@@ -10,6 +10,7 @@ from app.api.v1.jobs import router as jobs_router
 from app.api.v1.queues import router as queues_router
 from app.api.v1.stats import router as stats_router
 from app.core.config import get_settings
+from app.api.v1.metrics import router as metrics_router
 from app.core.errors import DomainError, domain_error_handler
 from app.db.session import engine
 
@@ -43,6 +44,7 @@ def create_app() -> FastAPI:
     app.include_router(dead_letters_router, prefix="/api/v1")
     app.include_router(stats_router, prefix="/api/v1")
     app.include_router(events_router, prefix="/api/v1")
+    app.include_router(metrics_router, prefix="/api/v1") 
 
     _ = get_settings()  # keep import side-effect for env validation
     return app

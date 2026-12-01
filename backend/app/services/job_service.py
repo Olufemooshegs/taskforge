@@ -15,6 +15,7 @@ from app.core.errors import (
 from app.domain.enums import JobStatus
 from app.domain.policies.idempotency import fingerprint_request
 from app.models.job import Job
+from app.monitoring.metrics import jobs_submitted
 from app.repositories import job_repository, outbox_repository, queue_repository
 from app.schemas.job import (
     PRIORITY_MAP,
@@ -183,6 +184,7 @@ async def submit_job(
                 return _submit_response(existing, q.name if q else "unknown"), True
         raise
 
+    jobs_submitted.labels(queue=queue.name, task_name=req.task_name).inc()
     return _submit_response(job, queue.name), False
 
 

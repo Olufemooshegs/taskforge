@@ -6,6 +6,13 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.policies.retry import compute_backoff
+from app.monitoring.metrics import (
+    job_execution_seconds,
+    jobs_dead_lettered,
+    jobs_failed,
+    jobs_retried,
+    jobs_succeeded,
+)
 from app.workers.executor import ExecutionOutcome
 
 
@@ -17,6 +24,8 @@ async def record_success(
     worker_id: uuid.UUID,
     lease_token: uuid.UUID,
     outcome: ExecutionOutcome,
+    queue_name: str = "unknown",
+    task_name: str = "unknown",
 ) -> bool:
     now = datetime.now(UTC)
     result_json = json.dumps(outcome.result) if outcome.result is not None else None
@@ -60,6 +69,10 @@ async def record_success(
         return False
 
     await session.commit()
+    jobs_succeeded.labels(queue=queue_name, task_name=task_name).inc()
+    job_execution_seconds.labels(queue=queue_name, status="succeeded").observe(
+        outcome.duration_ms / 1000.0
+    )
     return True
 
 
@@ -72,6 +85,8 @@ async def record_failure(
     lease_token: uuid.UUID,
     outcome: ExecutionOutcome,
     retry_policy: dict | None,
+    queue_name: str = "unknown",
+    task_name: str = "unknown",
 ) -> bool:
     now = datetime.now(UTC)
     attempt_status = "timed_out" if outcome.timed_out else "failed"
@@ -177,6 +192,18 @@ async def record_failure(
         await session.rollback()
         return False
 
+    # Common failure counter (before retry-vs-DL distinction)
+    error_type = outcome.error_type or "unknown"
+    jobs_failed.labels(
+        queue=queue_name, task_name=task_name, error_type=error_type
+    ).inc()
+    job_execution_seconds.labels(
+        queue=queue_name, status=attempt_status
+    ).observe(outcome.duration_ms / 1000.0)
+
+    if will_retry:
+        jobs_retried.labels(queue=queue_name, task_name=task_name).inc()
+
     # --- DL entry only when we're actually dead-lettering ---
     if not will_retry:
         await session.execute(
@@ -196,6 +223,9 @@ async def record_failure(
                 "error_type": outcome.error_type,
             },
         )
+        jobs_dead_lettered.labels(
+            queue=queue_name, task_name=task_name, error_type=error_type
+        ).inc()
 
     await session.commit()
     return True

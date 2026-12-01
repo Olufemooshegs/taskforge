@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.job_attempt import JobAttempt
+from app.monitoring.metrics import job_queue_wait_seconds
 
 
 @dataclass
@@ -21,6 +22,8 @@ class ClaimedJob:
     timeout_seconds: int
     lease_token: uuid.UUID
     lease_generation: int
+    priority: int
+    scheduled_at: datetime
 
 
 CLAIM_SQL = text("""
@@ -44,7 +47,8 @@ CLAIM_SQL = text("""
         updated_at = now()
     WHERE id IN (SELECT id FROM candidate)
     RETURNING id, queue_id, task_name, payload, attempts,
-              retry_policy, timeout_seconds, lease_generation
+              retry_policy, timeout_seconds, lease_generation,
+              priority, scheduled_at
 """)
 
 
@@ -54,6 +58,7 @@ async def claim_one(
     worker_id: uuid.UUID,
     queue_ids: list[uuid.UUID],
     lease_duration_seconds: int = 60,
+    queue_name_by_id: dict[uuid.UUID, str] | None = None,
 ) -> ClaimedJob | None:
     if not queue_ids:
         return None
@@ -78,6 +83,7 @@ async def claim_one(
     (
         job_id, queue_id, task_name, payload,
         attempts, retry_policy, timeout_seconds, lease_generation,
+        priority, scheduled_at,
     ) = row
 
     attempt_id = uuid.uuid4()
@@ -93,6 +99,21 @@ async def claim_one(
     )
     await session.commit()
 
+    # Record queue-wait histogram.
+    # Guard conditions:
+    #   - queue_name_by_id may be empty if called from a test that doesn't
+    #     pass it (metric observation is optional for unit tests)
+    #   - scheduled_at may be None for direct ClaimedJob construction in
+    #     tests that don't care about timing
+    #   - wait_s negative = clock skew, skip to avoid poisoning the histogram
+    if queue_name_by_id and scheduled_at is not None:
+        queue_name = queue_name_by_id.get(queue_id, "unknown")
+        wait_s = (datetime.now(UTC) - scheduled_at).total_seconds()
+        if wait_s >= 0:
+            job_queue_wait_seconds.labels(
+                queue=queue_name, priority=str(priority)
+            ).observe(wait_s)
+
     return ClaimedJob(
         job_id=job_id,
         attempt_id=attempt_id,
@@ -104,4 +125,6 @@ async def claim_one(
         timeout_seconds=timeout_seconds,
         lease_token=lease_token,
         lease_generation=lease_generation,
+        priority=priority,
+        scheduled_at=scheduled_at,
     )

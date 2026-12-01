@@ -62,6 +62,8 @@ services:
         condition: service_started
     volumes:
       - ./backend:/app
+    ports:
+      - "9091:9090"
     command: ["python", "-m", "app.workers"]
     stop_grace_period: 60s
     restart: on-failure:5
