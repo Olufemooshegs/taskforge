@@ -69,3 +69,12 @@ async def cancel_job(
     tenant_id: UUID = Depends(require_tenant),
 ) -> JobDetail:
     return await job_service.cancel_job(session, tenant_id, job_id)
+
+@router.post("/{job_id}/retry", response_model=JobDetail)
+async def retry_job(
+    job_id: UUID,
+    session: AsyncSession = Depends(get_session),
+    tenant_id: UUID = Depends(require_tenant),
+) -> JobDetail:
+    """Manually retry a failed or dead-lettered job."""
+    return await job_service.retry_job(session, tenant_id, job_id)

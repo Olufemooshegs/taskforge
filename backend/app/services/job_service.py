@@ -15,6 +15,7 @@ from app.core.errors import (
 from app.domain.enums import JobStatus
 from app.domain.policies.idempotency import fingerprint_request
 from app.models.job import Job
+from app.models.audit_log import AuditLog
 from app.monitoring.metrics import jobs_submitted
 from app.repositories import job_repository, outbox_repository, queue_repository
 from app.schemas.job import (
@@ -249,5 +250,80 @@ async def cancel_job(
     job.status = JobStatus.CANCELLED.value
     job.updated_at = datetime.now(UTC)
     await session.commit()
+    attempts = await job_repository.get_attempts(session, job.id)
+    return _job_to_detail(job, queue_name, attempts)
+
+async def retry_job(
+    session: AsyncSession, tenant_id: UUID, job_id: UUID
+) -> JobDetail:
+    """Manually retry a failed or dead-lettered job.
+
+    Moves the job back to 'queued' with a fresh attempt budget.
+    Only 'failed' and 'dead_lettered' jobs are retryable — queued,
+    running, succeeded, and cancelled are rejected.
+
+    Semantics:
+      - attempts reset to 0 (fresh max_attempts budget for the retry)
+      - job_attempts history preserved (audit trail unchanged)
+      - lease fields cleared
+      - outbox event written so the worker picks it up
+      - audit log entry with actor='api-admin'
+    """
+    row = await job_repository.get_by_id(session, tenant_id, job_id, lock=True)
+    if row is None:
+        raise JobNotFoundError(f"Job {job_id} not found")
+    job, queue_name = row
+
+    retryable_statuses = {JobStatus.FAILED.value, JobStatus.DEAD_LETTERED.value}
+    if job.status not in retryable_statuses:
+        raise InvalidTransitionError(
+            f"Cannot manually retry job in status '{job.status}'. "
+            f"Only {sorted(retryable_statuses)} jobs can be manually retried."
+        )
+
+    old_status = job.status
+    now = datetime.now(UTC)
+    job.status = JobStatus.QUEUED.value
+    job.attempts = 0
+    job.completed_at = None
+    job.last_error = None
+    job.scheduled_at = now
+    job.updated_at = now
+    job.locked_by = None
+    job.lease_token = None
+    job.locked_until = None
+
+    event_id = uuid4()
+    await outbox_repository.create(
+        session,
+        event_id=event_id,
+        tenant_id=tenant_id,
+        event_type="job.available",
+        payload={
+            "event_id": str(event_id),
+            "event_type": "job.available",
+            "tenant_id": str(tenant_id),
+            "queue_id": str(job.queue_id),
+            "created_at": now.isoformat(),
+        },
+    )
+
+    session.add(
+        AuditLog(
+            id=uuid4(),
+            tenant_id=tenant_id,
+            actor="api-admin",
+            action="manual_retry",
+            resource_type="job",
+            resource_id=job_id,
+            extra_data={
+                "old_status": old_status,
+                "new_status": JobStatus.QUEUED.value,
+            },
+        )
+    )
+
+    await session.commit()
+
     attempts = await job_repository.get_attempts(session, job.id)
     return _job_to_detail(job, queue_name, attempts)
