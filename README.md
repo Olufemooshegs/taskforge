@@ -16,7 +16,7 @@ Built against the technical specification in `docs/architecture.md` (source of t
 
 End-to-end flow works and is demonstrable: submit → persist → dispatch → claim → execute → retry → dead-letter → recover-after-Redis-outage → recover-after-worker-crash, plus a Next.js operational dashboard and a typed Python SDK.
 
-**Post-MVP hardening** added integration + chaos test suites, CI, and Prometheus observability.
+**Post-MVP hardening**: integration + chaos test suites, CI, Prometheus observability, Grafana dashboards.
 
 | Block | Scope | Status |
 |---|---|---|
@@ -31,8 +31,9 @@ End-to-end flow works and is demonstrable: submit → persist → dispatch → c
 | 6 | Python SDK (`sdk/`) — typed async client + task registry | ✅ |
 | 7 | Integration + chaos test suites + CI (post-MVP) | ✅ |
 | 8 | Observability: Prometheus `/metrics`, queue-wait + execution histograms, structured log correlation | ✅ |
+| 9 | Monitoring stack: Prometheus scrape + alert rules, Grafana auto-provisioned dashboard | ✅ |
 
-Tagged releases: `v0.1.0-mvp`, `v0.1.1-redesign`, `v0.1.2-resilient`, `v0.1.3-sdk`, `v0.1.4-pypi`, `v0.1.6-sdk-0.1.4`, `v0.2.0-reliability-tested`, `v0.3.0-observability`.
+Tagged releases: `v0.1.0-mvp`, `v0.1.1-redesign`, `v0.1.2-resilient`, `v0.1.3-sdk`, `v0.1.4-pypi`, `v0.1.6-sdk-0.1.4`, `v0.2.0-reliability-tested`, `v0.3.0-observability`, `v0.3.1-monitoring`.
 
 ---
 
@@ -55,18 +56,20 @@ sleep 5 && docker compose ps
 docker compose exec backend alembic upgrade head
 ```
 
-You should see 5 services `Up`: `postgres`, `redis`, `backend`, `worker`, `dashboard`.
+You should see 7 services `Up`: `postgres`, `redis`, `backend`, `worker`, `dashboard`, `prometheus`, `grafana`.
 
 First dashboard hit triggers a Next.js dev compile (~8s); subsequent hits are <300ms.
 
 | URL | Purpose |
 |---|---|
-| http://localhost:3001 | Dashboard (Overview / Jobs / Job Detail) |
+| http://localhost:3001 | Operational dashboard (Overview / Jobs / Job Detail) |
 | http://localhost:8000/docs | FastAPI interactive API docs |
 | http://localhost:8000/api/v1/health/ready | Readiness probe |
 | http://localhost:8000/api/v1/stats | Overview stats JSON (dashboard consumes via proxy) |
 | http://localhost:8000/api/v1/metrics | Prometheus metrics (backend process) |
 | http://localhost:9091/metrics | Prometheus metrics (worker process) |
+| http://localhost:9092 | Prometheus — scrape UI, targets, alert rules |
+| http://localhost:3002 | Grafana — auto-provisioned dashboard, anonymous viewer |
 
 ---
 
@@ -158,6 +161,66 @@ Every line emitted during a job's execution carries `[job= a= w=]` — first 8 c
 ```
 
 The value: grep one job_id and the entire lifecycle returns. No chronological correlation guesswork across concurrent workers. Implementation in `backend/app/monitoring/logging.py`.
+
+### Monitoring stack
+
+Prometheus and Grafana are wired up in compose. Both are auto-provisioned — no manual clicking.
+
+| Service | URL | What |
+|---|---|---|
+| Prometheus | http://localhost:9092 | Scrapes backend + worker every 15s, evaluates 6 alert rules |
+| Grafana | http://localhost:3002 | Auto-provisioned Prometheus datasource + TaskForge dashboard |
+
+**Grafana** is open with anonymous viewer access — no login required. Open the dashboard directly:
+
+```
+http://localhost:3002/d/taskforge-main
+```
+
+Eight panels:
+
+| Panel | Shows |
+|---|---|
+| Submission rate | jobs/sec accepted by the API |
+| Success rate | % of completed that succeeded (green ≥99%, yellow ≥90%) |
+| Live workers | workers heartbeating in the last 60s |
+| Outbox backlog | events waiting to publish to Redis |
+| Queue wait (P50/P95/P99) | submission → claim latency |
+| Execution duration (P50/P95/P99) | claim → ack latency |
+| Jobs by outcome (last 5m) | submitted / succeeded / retried / dead-lettered |
+| Queue depth | current per-queue, per-status counts |
+
+**Prometheus alert rules** — six predefined, evaluated every 30s:
+
+| Alert | Fires when |
+|---|---|
+| `TaskForgeWorkerScrapeDown` | Worker `/metrics` unreachable for 1m |
+| `TaskForgeNoLiveWorkers` | Zero workers with a heartbeat for 2m |
+| `TaskForgeQueueStuck` | Jobs submitted but none completing for 5m |
+| `TaskForgeOutboxBacklog` | >100 outbox events pending for 5m |
+| `TaskForgeHighQueueWait` | P95 queue-wait >30s for 5m |
+| `TaskForgeHighDLQRate` | Dead-letter rate >0.1/sec for 5m |
+
+Alert rules live in `infrastructure/prometheus/alert-rules.yml`. Prometheus's own UI at `http://localhost:9092/alerts` shows current firing/pending state.
+
+**Dashboard query notes** (why the panels are tuned the way they are):
+- Stat panels use `max()` aggregator so gauge series from backend + worker collapse to a single value, not a duplicated pair
+- Histogram percentiles use `increase()[10m]` rather than `rate()[5m]` — `rate()` returns NaN at dev-scale event rates; `increase()` returns integer counts `histogram_quantile` can rank correctly
+- Jobs-by-outcome uses absolute counts (`increase()[5m]`) so 6 events are visible on the Y-axis (a `rate()` expression would render as 0.1 req/s, invisible on a 0-100 scale)
+
+**Watch panels update live:**
+
+```bash
+# Start a workload in one terminal
+for i in $(seq 1 30); do
+  curl -s -o /dev/null -X POST http://localhost:8000/api/v1/jobs \
+    -H "Content-Type: application/json" -H "X-API-Key: dev-api-key-change-me" \
+    -d "{\"queue\":\"default\",\"task_name\":\"echo\",\"payload\":{\"i\":$i}}"
+  sleep 0.2
+done
+```
+
+Watch on `http://localhost:3002/d/taskforge-main`: submission rate spikes, success rate stays green, queue-wait percentiles stay sub-second, live workers unchanged.
 
 ---
 
@@ -298,7 +361,31 @@ taskforge_job_execution_seconds_count{queue="default",status="succeeded"} 1.0
 taskforge_job_queue_wait_seconds_count{queue="default",priority="2"} 1.0
 ```
 
-The queue-wait histogram is what operators use for P50/P95/P99 latency of submission-to-claim — the metric that tells you if the worker fleet is falling behind.
+### 8. Dashboard + alerts
+
+Open http://localhost:3002/d/taskforge-main. All 8 panels render against live data. Submit a few jobs and watch submission-rate spike, success-rate recompute, queue-wait percentiles update, and jobs-by-outcome track the submission.
+
+Check Prometheus's view:
+
+```bash
+# Both targets healthy?
+curl -s http://localhost:9092/api/v1/targets \
+  | python3 -c "import sys,json; [print(f\"{t['scrapePool']:20s} {t['health']}\") for t in json.load(sys.stdin)['data']['activeTargets']]"
+
+# Alert rules loaded?
+curl -s http://localhost:9092/api/v1/rules \
+  | python3 -c "import sys,json; [print(f\"{g['name']}: {len(g['rules'])} rules\") for g in json.load(sys.stdin)['data']['groups']]"
+```
+
+**Expected:**
+
+```
+taskforge-backend    up
+taskforge-worker     up
+taskforge.availability: 2 rules
+taskforge.stuck: 2 rules
+taskforge.slo: 2 rules
+```
 
 ---
 
@@ -389,6 +476,13 @@ flowchart TB
         HB --> DB
     end
 
+    subgraph Monitoring["Monitoring stack"]
+        direction TB
+        Prom["Prometheus :9092<br/>scrape every 15s<br/>6 alert rules"]
+        Graf["Grafana :3002<br/>auto-provisioned dashboard"]
+        Prom --> Graf
+    end
+
     Curl -->|"POST /api/v1/jobs"| Auth
     SDK -.->|"TaskForgeClient"| Auth
     Browser --> Pages
@@ -411,6 +505,9 @@ flowchart TB
     Reap --> T_Attempts
     Reap -->|"retry or dead_letter"| T_Jobs
     Sched --> T_Outbox
+
+    Prom -.->|"scrape /api/v1/metrics"| MetricsEP
+    Prom -.->|"scrape :9090/metrics"| MetricsSRV
 ```
 
 ### Job lifecycle (state machine)
@@ -673,7 +770,7 @@ All configuration via environment variables. See `.env.example` for the full lis
 | `HEARTBEAT_INTERVAL_SECONDS` | `20` | Worker heartbeat + lease renewal interval |
 | `RECOVERY_SCAN_INTERVAL_SECONDS` | `10` | Lease reaper scan interval |
 
-**Ports are remapped to avoid conflicts** with other local projects: Postgres host `5434`, Redis host `6381`, backend `8000`, dashboard `3001`, worker Prometheus `9091` (container listens on `9090`). Inside the Docker network, services use their standard ports.
+**Ports are remapped to avoid conflicts** with other local projects: Postgres host `5434`, Redis host `6381`, backend `8000`, dashboard `3001`, worker Prometheus `9091` (container `9090`), Prometheus server `9092`, Grafana `3002`.
 
 ---
 
@@ -703,7 +800,7 @@ All configuration via environment variables. See `.env.example` for the full lis
 - ✅ Dead-letter on exhaustion with `dead_letter_entries` row
 - ✅ Worker heartbeats (20s)
 - ✅ **Lease renewal** — periodic `locked_until` extension while handler runs
-- ✅ **Lease reaper** — recovers jobs with expired leases (marks attempt `worker_lost`, retries or DLs, writes `audit_logs`)
+- ✅ **Lease reaper** — recovers jobs with expired leases
 - ✅ **Worker crash recovery** — verified end-to-end via `crash_self` handler
 - ✅ Docker `restart: on-failure:5` on worker service
 - ✅ Graceful worker shutdown (`stop_grace_period: 60s`)
@@ -743,27 +840,32 @@ All configuration via environment variables. See `.env.example` for the full lis
 - ✅ Structured log correlation — `[job= a= w=]` prefix on every line during a job's lifecycle
 - ✅ Bounded label cardinality (`job_id`, `worker_id` never used as labels)
 
+**Monitoring stack**
+- ✅ Prometheus server in compose (`:9092`), scrapes backend + worker every 15s
+- ✅ 6 alert rules: WorkerScrapeDown, NoLiveWorkers, QueueStuck, OutboxBacklog, HighQueueWait, HighDLQRate
+- ✅ Grafana in compose (`:3002`), anonymous viewer, auto-provisioned datasource + dashboard
+- ✅ 8-panel TaskForge dashboard (throughput, success rate, workers, outbox, queue-wait percentiles, exec percentiles, jobs by outcome, queue depth)
+- ✅ Dashboard queries tuned for sparse dev traffic (`increase()` over `rate()`, `max()` for gauge disambiguation)
+
 ---
 
 ## Planned features
 
 | # | Item | Notes |
 |---|---|---|
-| 1 | **Prometheus alerts** | Stuck jobs (no state change > 5m), stale workers (heartbeat > 60s), high DLQ rate. Config in `infrastructure/prometheus/`. |
-| 2 | **Grafana dashboards** | Throughput, queue depth, success rate, DLQ count, queue wait percentiles. One provisioning YAML + one dashboard JSON. |
-| 3 | **Manual retry from `failed` state** | `POST /jobs/{id}/retry`. Currently `failed` is defined but no API action produces it. |
-| 4 | **Dead-letter replay** | `POST /dead-letters/{id}/replay`. Row + inspection exist; replay action doesn't. |
-| 5 | **Dead-letter dashboard page** | API exists. UI page not built. |
-| 6 | **Weighted fair scheduling** | Spec §10. Currently strict priority. |
-| 7 | **SSE live updates in dashboard** | Replaces 2-3s polling. |
-| 8 | **k6 benchmark report** | Spec §15. |
-| 9 | **Rate limiting** | Spec §14. |
-| 10 | **Queue-level `max_concurrency` enforcement** | Column exists, worker doesn't honor per-queue caps. |
-| 11 | **Worker heartbeat staleness monitoring** | Metric exists (`taskforge_workers_live`), but no alert rule yet. |
-| 12 | **`XAUTOCLAIM` for pending dispatch messages** | Spec §3.3 explicitly deferred. |
-| 13 | **OpenTelemetry tracing** | Low priority — needs a trace backend (Jaeger/Tempo) to be visible. Metrics + logs cover the same operational ground for v1. |
-| 14 | **SDK: batch enqueue** | Submit N jobs in one HTTP call. |
-| 15 | **SDK: sync client** | Currently async-only. |
+| 1 | **Alertmanager delivery** | Rules evaluate and show firing alerts at `/alerts`, but no Alertmanager service in compose yet. Delivery to Slack/PagerDuty is downstream config. |
+| 2 | **Manual retry from `failed` state** | `POST /jobs/{id}/retry`. Currently `failed` is defined but no API action produces it. |
+| 3 | **Dead-letter replay** | `POST /dead-letters/{id}/replay`. Row + inspection exist; replay action doesn't. |
+| 4 | **Dead-letter dashboard page** | API exists. UI page not built. |
+| 5 | **Weighted fair scheduling** | Spec §10. Currently strict priority. |
+| 6 | **SSE live updates in dashboard** | Replaces 2-3s polling. |
+| 7 | **k6 benchmark report** | Spec §15. |
+| 8 | **Rate limiting** | Spec §14. |
+| 9 | **Queue-level `max_concurrency` enforcement** | Column exists, worker doesn't honor per-queue caps. |
+| 10 | **`XAUTOCLAIM` for pending dispatch messages** | Spec §3.3 explicitly deferred. |
+| 11 | **OpenTelemetry tracing** | Low priority — needs a trace backend (Jaeger/Tempo) to be visible. Metrics + logs cover the same operational ground for v1. |
+| 12 | **SDK: batch enqueue** | Submit N jobs in one HTTP call. |
+| 13 | **SDK: sync client** | Currently async-only. |
 
 ---
 
@@ -791,7 +893,7 @@ Documented honestly per spec §0 and §20.
 
 10. **SDK is async-only.** No sync client wrapper. Also missing: batch enqueue, client-side retries, CLI. See [`sdk/README.md`](./sdk/README.md#whats-not-here-yet).
 
-11. **No Prometheus alerts or Grafana dashboards yet.** The `/metrics` endpoints exist and expose everything needed. The alerting rules and dashboard JSON are the first two items in Planned features.
+11. **Alert delivery is not wired.** Prometheus evaluates six rules and shows firing alerts at `http://localhost:9092/alerts`, but no Alertmanager service is included in compose. Alert routing to Slack/PagerDuty is a downstream config decision — the alerts exist and can be delivered to any Alertmanager endpoint.
 
 12. **Backend access logs don't carry the `[job= a= w=]` prefix.** Only the worker does. The backend's uvicorn logger would need a FastAPI middleware to bind context per-request; deferred — worker-side correlation is where the debug value is highest.
 
@@ -834,9 +936,11 @@ taskforge/
 │   ├── examples/quickstart.py
 │   ├── pyproject.toml
 │   └── README.md
+├── infrastructure/
+│   ├── prometheus/             prometheus.yml · alert-rules.yml (6 alerts)
+│   └── grafana/                provisioning/ · dashboards/taskforge.json (8 panels)
 ├── .github/
 │   └── workflows/test.yml      CI (sdk + full-stack jobs)
-├── infrastructure/             (reserved: Prometheus, Grafana)
 ├── benchmarks/                 (reserved: k6 scripts, reports)
 ├── docs/                       architecture.md, reliability.md
 ├── docker-compose.yml

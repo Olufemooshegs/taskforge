@@ -1,0 +1,94 @@
+groups:
+  - name: taskforge.availability
+    interval: 30s
+    rules:
+      - alert: TaskForgeWorkerScrapeDown
+        expr: up{job="taskforge-worker"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TaskForge worker metrics endpoint is down"
+          description: >
+            Prometheus has not been able to scrape the worker for 1 minute.
+            Either the worker process died, or the metrics HTTP server failed
+            to bind. Check `docker compose ps worker` and `docker compose logs worker`.
+
+      - alert: TaskForgeNoLiveWorkers
+        expr: taskforge_workers_live == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Zero live workers with heartbeats in the last 60s"
+          description: >
+            All registered workers have stale heartbeats. Jobs will queue
+            but nothing will process them. Check `docker compose ps worker`
+            and `docker compose logs worker`.
+
+  - name: taskforge.stuck
+    interval: 30s
+    rules:
+      - alert: TaskForgeQueueStuck
+        expr: |
+          (sum(increase(taskforge_jobs_submitted_total[5m])) > 0)
+          and
+          (
+            sum(increase(taskforge_jobs_succeeded_total[5m]))
+            + sum(increase(taskforge_jobs_failed_total[5m]))
+            + sum(increase(taskforge_jobs_dead_lettered_total[5m]))
+          ) == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Jobs are queuing but not completing"
+          description: >
+            Jobs have been submitted in the last 5 minutes, but none have
+            succeeded, failed, or dead-lettered. Workers may be stuck.
+            Check `docker compose logs worker` for claim failures.
+
+      - alert: TaskForgeOutboxBacklog
+        expr: taskforge_outbox_pending > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbox backlog is growing ({{ $value }} pending)"
+          description: >
+            More than 100 outbox events are waiting to be published to Redis.
+            The relay may be stuck or Redis is unreachable. Jobs will still
+            process via PostgreSQL polling, but dispatch latency is degraded.
+
+  - name: taskforge.slo
+    interval: 30s
+    rules:
+      - alert: TaskForgeHighQueueWait
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(taskforge_job_queue_wait_seconds_bucket[5m]))
+          ) > 30
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "P95 queue wait above 30s for 5 minutes"
+          description: >
+            The 95th-percentile submission-to-claim latency has exceeded 30s
+            for 5 minutes (currently {{ $value | printf "%.1f" }}s). Worker
+            capacity may be insufficient for current submission load, or a
+            queue has no workers.
+
+      - alert: TaskForgeHighDLQRate
+        expr: sum(rate(taskforge_jobs_dead_lettered_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dead-letter rate above 0.1/sec for 5 minutes"
+          description: >
+            Jobs are entering the dead-letter queue at {{ $value | printf "%.2f" }}/sec.
+            Sustained high DLQ rate usually means a handler bug, an expired
+            downstream credential, or a retry policy that's too aggressive.
+            Check `job_attempts` for the dominant error_type.
